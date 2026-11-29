@@ -1,0 +1,2294 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.4" snapToGrid="false">
+  <code><![CDATA[; =====================================================================
+;  USV Marine Plastic Collection
+;  Hybrid agent-based + cellular automaton + discrete-event model
+;  TEB2103 Modelling and Simulation, Universiti Teknologi PETRONAS
+;
+;  Layers
+;   * Agents: Search-and-Collect USVs (SC-USVs) find and pick up plastic;
+;     Transport USVs (T-USVs) carry full loads back to base.
+;   * Wave CA: every patch holds a surface height h, updated from its
+;     8 neighbours with a discrete 2D wave equation. The sea state slows
+;     the USVs and can hide plastic in troughs; USV wakes feed back in.
+;   * DES: an event list of timed activities (picking, transfer at sea,
+;     unloading), a pickup queue for T-USVs and a berth queue at base.
+;
+;  Scenarios (chooser `scenario`)
+;   1. Normal collection: static plastic.
+;   2. Strong current / wind: drifting plastic, wind shifts and storms.
+;   3. Marine animals and obstacles: rocks and visiting animals that
+;      the USVs steer around and wait for.
+;
+;  Time advances one tick at a time; an event scheduled for time t is
+;  processed at the start of the first tick >= t. See the Info tab for
+;  the full model description.
+; =====================================================================
+
+globals [
+  base-x base-y
+  total-generated-kg delivered-kg delivered-items trips
+  done? finish-tick
+  sc-wait-ticks           ; SC-USV ticks spent waiting for / transferring to a T-USV (all SC-USVs)
+  sc-patrol-ticks         ; SC-USV ticks spent patrolling with no target (all SC-USVs)
+  missed-sightings        ; in-range items hidden by waves (counted per tick)
+  wave-time               ; clock of the wave CA (also runs during warm-up)
+  phase-1 phase-2         ; random starting phases of the two swell trains
+  ; ---- DES layer ----
+  event-queue             ; future events sorted by time; each is (list time kind agent)
+  pickup-queue            ; SC-USVs waiting for a T-USV to be assigned
+  berth-queue             ; T-USVs waiting for a free unloading berth
+  berth-free              ; number of free berths at base
+  queue-waits             ; per pickup: request -> T-USV assigned
+  response-times          ; per pickup: request -> transfer starts
+  berth-waits             ; per delivery: arrival at base -> unloading starts
+  tu-busy-ticks           ; sum over ticks of the number of busy T-USVs
+  berth-busy-ticks        ; sum over ticks of the number of busy berths
+  queue-len-sum           ; sum over ticks of the pickup queue length
+  transfers               ; completed hand-offs at sea
+  ; ---- scenarios ----
+  scen                    ; 1, 2 or 3, read from the scenario chooser
+  current-heading         ; S2: direction the surface current flows towards
+  current-speed           ; S2: current speed in normal weather (m/tick); 0 in S1 and S3
+  storm?                  ; S2: is a storm on?
+  storm-mult              ; S2: factor a storm multiplies wind forcing and current by (1 = no storm)
+  storms                  ; S2: number of storms so far
+  storm-ticks             ; S2: ticks with a storm on
+  storm-hold-ticks        ; S2: SC-USV ticks spent holding position because of a storm
+  wind-shifts             ; S2: number of wind shifts so far
+  targets-lost            ; S2: targets that drifted out of sensor range before pick-up
+  animal-arrivals         ; S3: animals that have arrived so far
+  holds                   ; S3: number of times an SC-USV had to wait for an animal
+  sc-hold-ticks           ; S3: SC-USV ticks spent waiting for an animal to leave
+  close-calls             ; S3: USV ticks spent closer than half the safe distance to an animal
+  ; ---- storm visuals (display only, no effect on results) ----
+  storm-level             ; 0 = calm look, 1 = full storm look; eases in and out
+  flash-ticks             ; ticks left of a lightning flash
+  ; ---- caches (performance only) ----
+  base-patches            ; the grey base patches, found once
+  proj-heading            ; wave-heading the cached swell projections were made for
+  h-abs-sum               ; sum of |h| over all patches, collected during the CA update
+]
+
+; breeds declared later are drawn on top: shadows sit under everything
+breed [shadows shadow]    ; visual only: one per USV
+breed [rocks rock]        ; S3: fixed obstacles
+breed [plastics plastic]
+breed [animals animal]    ; S3: marine animals (moving, temporary obstacles)
+breed [sprays spray]      ; visual only: bow spray puffs
+breed [raindrops raindrop] ; visual only: rain streaks during a storm
+breed [markers marker]    ; visual only: wind / current arrow
+breed [scs sc]            ; Search-and-Collect USV
+breed [tus tu]            ; Transport USV
+
+turtles-own [
+  load-items load-kg state
+  ; boat-effects state (visual only)
+  course                  ; real direction of travel; heading may be tilted for display
+  roll roll-vel           ; displayed rocking angle and its rate of change
+  my-shadow               ; this USV's shadow agent
+  spray-cooldown          ; ticks until the next spray puff is allowed
+  radius                  ; S3: body radius of a rock or animal (m)
+]
+sprays-own [ life ]
+raindrops-own [ rain-life ]
+; claimed-by: SC-USV that has locked on to it; held?: being picked up (does not drift)
+plastics-own [ weight claimed-by held? ]
+scs-own [ target waypoints wp-index requested? request-time ]
+tus-own [ assigned arrive-time ]                       ; assigned: SC-USV this T-USV is serving
+patches-own [ h old-h new-h energy    ; wave CA state: height now, last tick, next; energy = running mean of h^2
+               nbrs proj1 proj2 ]      ; caches: neighbour set, and position along each swell direction
+
+; ---------------------------------------------------------------------
+; Constants
+; ---------------------------------------------------------------------
+to-report plastic-weight-min report 1.0 end
+to-report plastic-weight-max report 5.0 end
+to-report wave-c2 report 0.5 end        ; wave speed squared (stable up to ~0.8)
+to-report wave-damping report 0.98 end  ; energy kept per tick
+to-report gusts-per-tick report 3 end   ; short wind gusts (chop) per tick
+to-report wind-forcing report 0.015 end ; how hard the wind pumps the swell each tick
+to-report chop-share report 0.25 end    ; size of a chop gust relative to wave-strength
+; speed at which crests travel across this CA, in patches per tick.
+; For smooth waves (mean of 8 neighbours - h) is about 3/8 of the Laplacian,
+; so the effective c^2 is wave-c2 * 3/8.
+to-report wave-celerity report sqrt (wave-c2 * 3 / 8) end
+
+; boat-effects constants (visual only)
+to-report boat-size report 5 end
+to-report sun-direction report 135 end  ; shadows fall towards the south-east
+to-report bob-gain report 0.05 end      ; size change per unit of wave height
+to-report roll-gain report 30 end       ; degrees of roll per unit of cross-slope
+to-report pitch-gain report 0.05 end    ; shadow shift (m) per unit of slope along the hull
+to-report spray-slope report 0.09 end   ; how steep a face must be to throw spray
+
+; =====================================================================
+; SETUP
+; =====================================================================
+to setup
+  clear-all
+  if fixed-seed? [ random-seed seed ]
+  set base-x 10
+  set base-y 10
+  set done? false
+
+  ; DES layer starts empty
+  set event-queue []
+  set pickup-queue []
+  set berth-queue []
+  set berth-free num-berths
+  set queue-waits []
+  set response-times []
+  set berth-waits []
+
+  ask patches [ set h 0 set old-h 0 set new-h 0 set nbrs neighbors ]
+  set proj-heading "none"            ; forces the swell projections to be computed
+  set base-patches patches with [ distancexy base-x base-y < 2.5 ]
+  set wave-time 0
+  set phase-1 random-float 360
+  set phase-2 random-float 360
+
+  ; scenario set-up
+  set scen read-from-string first scenario
+  set storm? false
+  set storm-mult 1
+  set current-heading wave-heading                      ; the wind drives both
+  set current-speed ifelse-value scen = 2 [ current-speed-mean ] [ 0 ]
+
+  ; SC-USV i patrols its own block of lawnmower lanes
+  foreach range num-sc [ i ->
+    create-scs 1 [
+      set shape "sc-usv"  set color red  set size boat-size
+      set state "searching"
+      set target nobody
+      set requested? false
+      set waypoints build-waypoints i
+      set wp-index 0
+      ifelse num-sc = 1
+        [ setxy 50 50 ]
+        [ let wp first waypoints  setxy (first wp) (last wp) ]
+      init-boat-visuals "sc-usv-shadow"
+      if show-trails? [ pen-down ]
+    ]
+  ]
+
+  repeat num-tu [
+    create-tus 1 [
+      set shape "tu-usv"  set color lime  set size boat-size
+      setxy base-x base-y
+      set state "idle"
+      set assigned nobody
+      init-boat-visuals "tu-usv-shadow"
+      if show-trails? [ pen-down ]
+    ]
+  ]
+
+  ; S3: rocks, kept away from the base
+  if scen = 3 [
+    create-rocks num-rocks [
+      set shape "rock"  set color gray - 1
+      set radius 2 + random-float 2
+      set size 2 * radius
+      set heading random-float 360
+      set label ""
+      place-rock
+      while [ distancexy base-x base-y < 15 ] [ place-rock ]
+    ]
+  ]
+
+  create-plastics num-plastics [
+    set shape "circle"  set color yellow
+    set weight precision (plastic-weight-min + random-float (plastic-weight-max - plastic-weight-min)) 1
+    set size 0.8 + 0.35 * weight
+    set claimed-by nobody
+    set held? false
+    place-plastic
+    ; S3: no plastic inside (or right next to) a rock's keep-out zone
+    if scen = 3 [
+      while [ any? rocks with [ distance myself < keep-out + 3 ] ] [ place-plastic ]
+    ]
+  ]
+  set total-generated-kg sum [weight] of plastics
+
+  ; let the sea build up before the USVs start, so waves are already present at tick 0
+  repeat 150 [ update-waves ]
+
+  set storm-level 0
+  set flash-ticks 0
+  if scen = 2 [
+    with-local-randomness [
+      create-markers 1 [
+        set shape "arrow"  set color white
+        setxy (max-pxcor - 6) (max-pycor - 6)
+        set label-color white
+      ]
+    ]
+  ]
+  update-storm-visuals
+  recolor-patches
+  update-boat-visuals
+  ask patch base-x (base-y - 3) [ set plabel "BASE" set plabel-color white ]
+  reset-ticks
+  setup-event-sources                ; first events need ticks, so after reset-ticks
+end
+
+to place-plastic   ; plastic procedure
+  setxy (spawn-margin + random-float (max-pxcor - 2 * spawn-margin))
+        (spawn-margin + random-float (max-pycor - 2 * spawn-margin))
+end
+
+to place-rock   ; rock procedure
+  setxy (8 + random-float (max-pxcor - 16)) (8 + random-float (max-pycor - 16))
+end
+
+; the random processes of each scenario
+to setup-event-sources
+  if scen = 2 [
+    schedule (random-exponential mean-wind-gap) "wind-shift" nobody
+    if storms? [ schedule (random-exponential mean-calm) "storm-start" nobody ]
+  ]
+  if scen = 3 [
+    schedule (random-exponential mean-animal-gap) "animal-arrive" nobody
+  ]
+end
+
+; Patrol route for SC-USV number i (0 .. num-sc - 1).
+; Lawnmower lanes are at most 1.8 x sensor radius apart, so every point
+; of the area is within sensor range of some lane. The lanes are split
+; into num-sc blocks of neighbouring lanes, one block per SC-USV.
+; The fixed route is shared, each SC-USV starting at a different point.
+to-report build-waypoints [i]
+  if patrol-mode = "fixed waypoints (original)" [
+    let route [[20 20] [20 80] [50 80] [50 20] [80 20] [80 80]]
+    let shift floor (i * length route / num-sc)
+    report sentence (sublist route shift length route) (sublist route 0 shift)
+  ]
+  let w world-width
+  let n max list 1 (ceiling (w / (1.8 * sensor-radius)))
+  let s w / n
+  let y-lo 3
+  let y-hi max-pycor - 3
+  let mine filter [ k -> floor (k * num-sc / n) = i ] range n
+  if empty? mine [ set mine range n ]    ; more SC-USVs than lanes: share them all
+  let pts []
+  foreach mine [ k ->
+    let x -0.5 + s * (k + 0.5)
+    ifelse k mod 2 = 0
+      [ set pts lput (list x y-lo) pts  set pts lput (list x y-hi) pts ]
+      [ set pts lput (list x y-hi) pts  set pts lput (list x y-lo) pts ]
+  ]
+  report pts
+end
+
+; =====================================================================
+; GO
+; =====================================================================
+to go
+  if done? [ stop ]
+  if ticks >= max-ticks [ stop ]
+  process-events                     ; 0. DES layer: every event due by now
+  update-waves                       ; 1. CA layer
+  if scen = 2 [ drift-plastics ]     ;    environment: current moves the plastic
+  if scen = 3 [ move-animals ]       ;    environment: animals wander
+  ; undo the display tilt so the agents work with their real course
+  ask (turtle-set scs tus) [ set heading course ]
+  ask (turtle-set scs tus) [         ; 2. agent layer, random order
+    ifelse breed = scs [ sc-step ] [ tu-step ]
+  ]
+  ask (turtle-set scs tus) [ set course heading ]
+  collect-stats
+  update-storm-visuals               ; 3. visual only, after all decisions
+  if ticks mod render-every = 0 [ recolor-patches ]   ; redrawing 10,000 patches is the slowest part
+  update-boat-visuals
+  tick
+  check-done
+end
+
+to check-done
+  if (not any? plastics) and (all? scs [load-items = 0]) and (all? tus [state = "idle"]) [
+    set done? true
+    set finish-tick ticks
+    ask scs [ set state "completed" set label "done" ]
+  ]
+end
+
+to collect-stats
+  set tu-busy-ticks tu-busy-ticks + count tus with [ state != "idle" ]
+  set berth-busy-ticks berth-busy-ticks + (num-berths - berth-free)
+  set queue-len-sum queue-len-sum + length pickup-queue
+  if storm? [ set storm-ticks storm-ticks + 1 ]
+  if scen = 3 [
+    set close-calls close-calls + count (turtle-set scs tus) with [
+      any? animals with [ distance myself < radius + animal-safe-distance / 2 ] ]
+  ]
+end
+
+; =====================================================================
+; DISCRETE EVENT LAYER
+;   Event list: a list of (list time kind agent), kept sorted by time.
+;   Events with the same time are handled in the order they were
+;   scheduled.
+;
+;   Events and what they do:
+;     pick-done      SC-USV finishes picking up its target item
+;     transfer-done  T-USV finishes taking the load from an SC-USV
+;     unload-done    T-USV finishes unloading at a base berth
+;     wind-shift     S2: the current turns and changes speed
+;     storm-start    S2: storm begins (stronger wind forcing and current)
+;     storm-end      S2: storm ends
+;     animal-arrive  S3: a marine animal appears near floating plastic
+;     animal-depart  S3: that animal leaves
+;     retry-target   S3: a holding SC-USV checks whether the animal has gone
+;   Instant events (no list entry needed): pickup request, dispatch,
+;   arrival at base.
+;   Every random process reschedules its own next event, so each one
+;   keeps running for the whole run.
+; =====================================================================
+to schedule [dt kind a]
+  let ev (list (ticks + dt) kind a)
+  ; the list is sorted, so the events not later than ev form its front part
+  let pos length filter [ x -> first x <= first ev ] event-queue
+  set event-queue insert-item pos event-queue ev
+end
+
+; start an activity of length dt; length 0 finishes it straight away
+to start-activity [dt kind a]
+  ifelse dt > 0 [ schedule dt kind a ] [ handle-activity kind a ]
+end
+
+to process-events
+  while [ not empty? event-queue and first first event-queue <= ticks ] [
+    let ev first event-queue
+    set event-queue but-first event-queue
+    handle-event (item 1 ev) (item 2 ev)
+  ]
+end
+
+; observer procedure (called only from process-events).
+; A dead agent compares equal to nobody, so stale events are skipped.
+to handle-event [kind a]
+  handle-activity kind a
+  if kind = "wind-shift"    [ wind-shift ]
+  if kind = "storm-start"   [ storm-start ]
+  if kind = "storm-end"     [ storm-end ]
+  if kind = "animal-arrive" [ animal-arrive ]
+  if kind = "animal-depart" [ if a != nobody [ ask a [ die ] ] ]
+  if kind = "retry-target"  [ if a != nobody [ ask a [ retry-target ] ] ]
+end
+
+; end of an activity; safe to call from any context
+to handle-activity [kind a]
+  if kind = "pick-done"     [ if a != nobody [ ask a [ finish-pick ] ] ]
+  if kind = "transfer-done" [ if a != nobody [ ask a [ finish-transfer ] ] ]
+  if kind = "unload-done"   [ if a != nobody [ ask a [ finish-unload ] ] ]
+end
+
+; ---------------------------------------------------------------------
+; Scenario 2: current, wind shifts and storms
+; ---------------------------------------------------------------------
+to wind-shift
+  set wind-shifts wind-shifts + 1
+  set current-heading (current-heading + random-normal 0 wind-shift-sd) mod 360
+  set current-speed current-speed-mean * (0.5 + random-float 1)
+  schedule (random-exponential mean-wind-gap) "wind-shift" nobody
+end
+
+to storm-start
+  set storm? true
+  set storms storms + 1
+  set storm-mult storm-factor
+  schedule (random-exponential mean-storm-length) "storm-end" nobody
+end
+
+to storm-end
+  set storm? false
+  set storm-mult 1
+  schedule (random-exponential mean-calm) "storm-start" nobody
+end
+
+; current speed right now (a storm makes it stronger)
+to-report cur-speed
+  report current-speed * storm-mult
+end
+
+; wind strength the wave CA feels right now
+to-report eff-wave
+  report wave-strength * storm-mult
+end
+
+; every item drifts with the current; small eddies spread them out.
+; Items being picked up are held by the SC-USV and do not drift.
+to drift-plastics
+  let v cur-speed
+  let hd current-heading
+  ask plastics with [ not held? ] [
+    set heading hd + random-normal 0 20
+    setxy clamp-x (xcor + v * sin heading) clamp-y (ycor + v * cos heading)
+  ]
+end
+
+; ---------------------------------------------------------------------
+; Scenario 3: animals (arrive and leave as events) and obstacles
+; ---------------------------------------------------------------------
+to animal-arrive
+  set animal-arrivals animal-arrivals + 1
+  ; animals are drawn to floating debris: appear close to a random item
+  let spot ifelse-value any? plastics [ one-of plastics ] [ one-of patches ]
+  create-animals 1 [
+    set shape "animal"  set color orange
+    set radius 1
+    set size 3
+    set label ""
+    move-to spot
+    set heading random-float 360
+    let off random-float 4
+    if can-move? off [ fd off ]
+    schedule (random-exponential mean-stay) "animal-depart" self
+  ]
+  schedule (random-exponential mean-animal-gap) "animal-arrive" nobody
+end
+
+to move-animals
+  ask animals [
+    rt random-float 40 - 20
+    if not can-move? 0.3 [ rt 180 ]
+    if can-move? 0.15 [ fd 0.15 ]
+  ]
+end
+
+; obstacle reporter: how close a USV may come (body radius + safe distance)
+to-report keep-out
+  report radius + ifelse-value breed = animals [ animal-safe-distance ] [ safe-distance ]
+end
+
+; is an animal close to item p?
+to-report animal-near? [p]
+  report any? animals with [ distance p < radius + animal-safe-distance ]
+end
+
+; is a point inside (or right next to) a rock's keep-out zone?
+to-report point-blocked? [x y]
+  report any? rocks with [ distancexy x y < keep-out + 2 ]
+end
+
+; SC-USV procedure: periodic check while holding. If the animal has
+; left, go in and collect the (still marked) item; if not, keep holding
+; and check again after another animal-wait ticks.
+to retry-target
+  if state != "holding" [ stop ]
+  ifelse target != nobody and animal-near? target
+    [ schedule animal-wait "retry-target" self ]
+    [ set state "searching" ]
+end
+
+; SC-USV procedure, every tick while holding: stay put, but back away
+; from an animal that comes too close, as long as the target stays
+; inside sensor range.
+to hold-position
+  let near animals with [ distance myself < keep-out + 1 ]
+  if not any? near or target = nobody [ stop ]
+  let a min-one-of near [ distance myself ]
+  face a
+  rt 180
+  let step 0.5 * usv-speed speed-sc
+  let nx xcor + step * sin heading
+  let ny ycor + step * cos heading
+  if can-move? step and [ distancexy nx ny ] of target < sensor-radius - 1 [ fd step ]
+end
+
+; USV reporter: heading after steering around nearby obstacles.
+;   attraction: unit vector towards the goal (desired heading)
+;   each obstacle ahead within reach of its keep-out zone adds
+;     w x (unit vector away from it + unit vector around it),
+;   w = (reach - clearance) / reach, capped at 2, so the push grows as
+;   the USV gets closer. "Around" is on the side the goal lies, so the
+;   USV slides past the obstacle instead of stopping in front of it.
+to-report avoid-heading [desired]
+  let reach 5
+  let obs (turtle-set rocks animals) with [ distance myself < keep-out + reach ]
+  if not any? obs [ report desired ]
+  let vx sin desired
+  let vy cos desired
+  foreach sort obs [ o ->
+    let d distance o
+    if d > 0 [
+      let b towards o
+      let clearance d - [keep-out] of o
+      if abs (subtract-headings desired b) < 100 or clearance < 1 [
+        let w min list 2 ((reach - clearance) / reach)
+        let away b + 180
+        let around ifelse-value (subtract-headings desired b) > 0 [ b + 90 ] [ b - 90 ]
+        set vx vx + w * (sin away + sin around)
+        set vy vy + w * (cos away + cos around)
+      ]
+    ]
+  ]
+  if vx = 0 and vy = 0 [ report desired ]
+  report atan vx vy
+end
+
+; ---------------------------------------------------------------------
+; Pickup requests and dispatcher
+;   Customers: SC-USVs with a load to hand over.  Servers: T-USVs.
+;   The dispatcher runs whenever a request arrives or a T-USV becomes
+;   free. It picks the request to serve (dispatch-policy) and sends the
+;   nearest idle T-USV to it.
+; ---------------------------------------------------------------------
+to request-pickup   ; SC-USV procedure
+  set requested? true
+  set request-time ticks
+  set pickup-queue lput self pickup-queue
+  dispatch
+end
+
+to dispatch
+  while [ not empty? pickup-queue and any? tus with [ state = "idle" ] ] [
+    let s next-request
+    set pickup-queue remove s pickup-queue
+    let t min-one-of (tus with [ state = "idle" ]) [ distance s ]
+    set queue-waits lput (ticks - [request-time] of s) queue-waits
+    ask t [ set assigned s  set state "retrieving" ]
+  ]
+end
+
+to-report next-request
+  if dispatch-policy = "fullest SC first" [
+    report first sort-by [ [a b] -> [load-kg] of a > [load-kg] of b ] pickup-queue
+  ]
+  if dispatch-policy = "nearest SC first" [
+    let idle tus with [ state = "idle" ]
+    report first sort-by [ [a b] -> min [distance a] of idle < min [distance b] of idle ] pickup-queue
+  ]
+  report first pickup-queue      ; first come, first served
+end
+
+; =====================================================================
+; WAVE CELLULAR AUTOMATON
+;   Rule for every cell (patch), applied to all cells at the same time:
+;     new-h = (2h - old-h + c^2 * (mean of 8 neighbours' h - h)) * damping
+;   This is a discrete 2D wave equation: disturbances travel, interfere
+;   and fade.
+;
+;   Wind input (what makes crests and troughs instead of round ripples):
+;   1. Swell: the wind pushes the surface a little every tick in the
+;      pattern of two long plane waves travelling towards wave-heading
+;      (the second is shorter, 25 degrees off and half as strong, which
+;      breaks the crests into irregular, realistic lines). The push moves
+;      at the CA's own wave speed, so the CA amplifies it into swell.
+;   2. Chop: 3 short gusts per tick, each a 7-patch line lying along the
+;      crest direction, add small irregular wavelets.
+; =====================================================================
+to update-waves
+  set wave-time wave-time + 1
+  set h-abs-sum 0
+  if proj-heading != wave-heading [
+    ; position of every patch along the two swell directions (only changes with wave-heading)
+    let pd1 wave-heading
+    let pd2 wave-heading + 25
+    with-local-randomness [
+      ask patches [
+        set proj1 pxcor * sin pd1 + pycor * cos pd1
+        set proj2 pxcor * sin pd2 + pycor * cos pd2
+      ]
+    ]
+    set proj-heading wave-heading
+  ]
+  if eff-wave > 0 [                  ; eff-wave = wave-strength, x storm-factor during an S2 storm
+    ; swell forcing (NetLogo trig is in degrees; heading 0 = north)
+    let k1 360 / wavelength
+    let k2 360 / (0.7 * wavelength)
+    let w1 wave-celerity * k1
+    let w2 wave-celerity * k2
+    let t wave-time
+    let f wind-forcing * eff-wave
+    ask patches [
+      set h h + f * ( sin (k1 * proj1 - w1 * t + phase-1)
+                    + 0.5 * sin (k2 * proj2 - w2 * t + phase-2) )
+    ]
+    ; chop: short gusts shaped like a piece of crest
+    repeat gusts-per-tick [
+      let push chop-share * eff-wave * one-of [1 -1]
+      ask one-of patches [
+        set h h + push
+        foreach [1 2 3] [ i ->
+          let a patch-at-heading-and-distance (wave-heading + 90) i
+          let b patch-at-heading-and-distance (wave-heading - 90) i
+          if a != nobody [ ask a [ set h h + push ] ]
+          if b != nobody [ ask b [ set h h + push ] ]
+        ]
+      ]
+    ]
+  ]
+  ; the CA rule itself
+  ask patches [
+    set new-h (2 * h - old-h + wave-c2 * (mean [h] of nbrs - h)) * wave-damping
+  ]
+  ask patches [
+    set old-h h
+    set h new-h
+    ; local sea state: running mean of h^2 over roughly the last 50 ticks
+    set energy 0.98 * energy + 0.02 * h * h
+    set h-abs-sum h-abs-sum + abs h
+  ]
+end
+
+; ---------------------------------------------------------------------
+; What a USV feels from the waves (turtle reporters)
+; ---------------------------------------------------------------------
+; local sea state: RMS wave height here over recent ticks. This does not
+; flip between crest and trough, it measures how rough this area is.
+to-report sea-state
+  report sqrt [energy] of patch-here
+end
+
+; 0 = following sea (moving with the waves), 1 = head sea (straight into them)
+to-report head-sea-factor
+  report (1 - cos (subtract-headings heading wave-heading)) / 2
+end
+
+; rise of the surface per metre along the USV's heading
+; (+ = climbing a wave face, - = running down one)
+to-report wave-slope
+  let ahead patch-at-heading-and-distance heading 1
+  let behind patch-at-heading-and-distance (heading + 180) 1
+  if ahead = nobody or behind = nobody [ report 0 ]
+  report ([h] of ahead - [h] of behind) / 2
+end
+
+; =====================================================================
+; SC-USV
+;   SEARCHING -> PICKING -> SEARCHING ...
+;   SEARCHING -> (full) WAITING -> TRANSFERRING -> SEARCHING ...
+;   ... -> COMPLETED
+; =====================================================================
+to sc-step
+  set label (word load-items "/" sc-capacity)
+  if state = "completed" [ stop ]
+  if state = "waiting" or state = "transferring" [
+    set sc-wait-ticks sc-wait-ticks + 1
+    if state = "waiting" and not requested? [ request-pickup ]
+    stop
+  ]
+  if state = "picking" [ stop ]          ; busy: the pick-done event wakes it up
+  if state = "holding" [                 ; S3: waiting for an animal to leave; retry-target wakes it up
+    set sc-hold-ticks sc-hold-ticks + 1
+    hold-position
+    stop
+  ]
+  ; S2 safety rule: stop searching while a storm is on
+  if storm? and storm-hold? and state = "searching" and any? plastics [
+    set storm-hold-ticks storm-hold-ticks + 1
+    stop
+  ]
+  if not any? plastics [
+    ifelse load-items > 0
+      [ set state "waiting"  if not requested? [ request-pickup ] ]
+      [ set state "completed" ]
+    stop
+  ]
+  check-early-request
+
+  ; S2: a target that drifts out of sensor range is lost
+  if scen = 2 and target != nobody [
+    if distance target > sensor-radius [
+      set targets-lost targets-lost + 1
+      ask target [ set claimed-by nobody ]
+      set target nobody
+    ]
+  ]
+
+  ; detect: items in range are seen unless a wave hides them this tick
+  if target = nobody [
+    let in-range plastics in-radius sensor-radius
+    ; with several SC-USVs, ignore items another SC-USV has locked on to
+    if num-sc > 1 [ set in-range in-range with [ claimed-by = nobody ] ]
+    let seen in-range with [ random-float 1 < detect-probability ]
+    set missed-sightings missed-sightings + (count in-range - count seen)
+    if any? seen [
+      set target min-one-of seen [ distance myself ]
+      let me self
+      ask target [ set claimed-by me ]
+    ]
+  ]
+
+  ; S3: an animal close to the target: keep the item marked and wait here
+  ; (it is in sensor range), checking again every animal-wait ticks
+  if scen = 3 and target != nobody [
+    if animal-near? target [
+      set state "holding"
+      set holds holds + 1
+      schedule animal-wait "retry-target" self
+      stop
+    ]
+  ]
+
+  ifelse target != nobody [
+    ; once locked on, the target is tracked (in S2 it keeps drifting)
+    if move-toward ([xcor] of target) ([ycor] of target) speed-sc [
+      ; arrived: picking up takes time, longer for heavier items
+      set state "picking"
+      ask target [ set held? true ]
+      start-activity (pick-base + pick-per-kg * [weight] of target) "pick-done" self
+    ]
+  ] [
+    set sc-patrol-ticks sc-patrol-ticks + 1
+    ; S3: skip a waypoint that lies inside a rock's keep-out zone
+    if scen = 3 and point-blocked? (first item wp-index waypoints) (last item wp-index waypoints) [
+      set wp-index (wp-index + 1) mod length waypoints
+    ]
+    let wp item wp-index waypoints
+    if move-toward (first wp) (last wp) speed-sc [
+      set wp-index (wp-index + 1) mod length waypoints
+    ]
+  ]
+end
+
+; with early dispatch, ask for a T-USV one item before the hold is full
+to check-early-request   ; SC-USV procedure
+  if early-dispatch? and state = "searching" and not requested?
+     and load-items > 0 and load-items >= sc-capacity - 1 [
+    request-pickup
+  ]
+end
+
+to finish-pick   ; SC-USV procedure (end of the picking activity)
+  if state != "picking" [ stop ]
+  set state "searching"
+  if target != nobody [ collect target ]   ; may switch to "waiting"
+  check-early-request
+end
+
+; plastic reporter: chance of being seen this tick, lower in rough water
+to-report detect-probability
+  ; an item in a trough is shadowed by the crest in front of it;
+  ; an item on a crest stands out and is always seen
+  report max list 0 (1 - 2 * wave-hiding * max list 0 (0 - [h] of patch-here))
+end
+
+to collect [p]
+  set load-items load-items + 1
+  set load-kg load-kg + [weight] of p
+  ask p [ die ]
+  set target nobody
+  if load-items >= sc-capacity [
+    set state "waiting"
+    if not requested? [ request-pickup ]
+  ]
+end
+
+; speeds for the plots, always worked out on the real course
+to-report sc-speed
+  report travel-speed speed-sc
+end
+
+to-report tu-speed
+  report travel-speed speed-t
+end
+
+to-report travel-speed [v0]
+  let shown heading
+  set heading course
+  let v usv-speed v0
+  set heading shown
+  report v
+end
+
+; =====================================================================
+; T-USV
+;   IDLE -> RETRIEVING -> TRANSFERRING -> RETURNING
+;        -> (QUEUED for a berth) -> UNLOADING -> IDLE
+; =====================================================================
+to tu-step
+  set label precision load-kg 1
+  if member? state ["idle" "transferring" "queued" "unloading"] [ stop ]
+
+  if state = "retrieving" [
+    if assigned = nobody or [state] of assigned = "completed" [
+      set assigned nobody
+      set state "returning"
+      stop
+    ]
+    let arrived? move-toward ([xcor] of assigned) ([ycor] of assigned) speed-t
+    ; with early dispatch the T-USV escorts the SC-USV until it is full
+    if arrived? and [state] of assigned = "waiting" [ start-transfer ]
+    stop
+  ]
+
+  if state = "returning" [
+    if move-toward base-x base-y speed-t [ arrive-base ]
+  ]
+end
+
+to start-transfer   ; T-USV procedure
+  let s assigned
+  set state "transferring"
+  ask s [ set state "transferring" ]
+  set response-times lput (ticks - [request-time] of s) response-times
+  start-activity (transfer-setup + transfer-per-item * [load-items] of s) "transfer-done" self
+end
+
+to finish-transfer   ; T-USV procedure (end of the transfer activity)
+  let s assigned
+  set assigned nobody
+  set transfers transfers + 1
+  ifelse s = nobody
+    [ set state "returning" ]
+    [ ask s [ set requested? false ]
+      take-load s ]
+end
+
+to take-load [s]
+  set load-kg load-kg + [load-kg] of s
+  set load-items load-items + [load-items] of s
+  ask s [
+    set load-kg 0
+    set load-items 0
+    set state ifelse-value any? plastics [ "searching" ] [ "completed" ]
+  ]
+  set state "returning"
+end
+
+; arrival at base: unload if a berth is free, otherwise join the berth queue
+to arrive-base   ; T-USV procedure
+  ifelse load-items = 0 [
+    set state "idle"
+    dispatch
+  ] [
+    set arrive-time ticks
+    ifelse berth-free > 0
+      [ start-unload ]
+      [ set state "queued"
+        set berth-queue lput self berth-queue ]
+  ]
+end
+
+to start-unload   ; T-USV procedure
+  set berth-free berth-free - 1
+  set berth-waits lput (ticks - arrive-time) berth-waits
+  set state "unloading"
+  start-activity unload-time "unload-done" self
+end
+
+; unloading time is random (exponential) with mean mean-unload
+to-report unload-time
+  report ifelse-value mean-unload > 0 [ random-exponential mean-unload ] [ 0 ]
+end
+
+to finish-unload   ; T-USV procedure (end of the unloading activity)
+  set trips trips + 1
+  set delivered-kg delivered-kg + load-kg
+  set delivered-items delivered-items + load-items
+  set load-kg 0
+  set load-items 0
+  set state "idle"
+  ; free the berth and give it to the next T-USV in the berth queue
+  set berth-free berth-free + 1
+  if not empty? berth-queue [
+    let nxt first berth-queue
+    set berth-queue but-first berth-queue
+    ask nxt [ start-unload ]
+  ]
+  dispatch                              ; this T-USV is free again
+end
+
+; =====================================================================
+; MOVEMENT (shared by all USVs)
+;   speed = v0 x slope-f / ((1 + drag x load) x (1 + wave-drag x sea x heading-f))
+;           (+ current x cos(angle to current) in S2)
+;   sea       = local RMS wave height (sea-state)
+;   heading-f = 0.3 in a following sea, 1.0 in a head sea
+;   slope-f   = 1 - surf-effect x slope, kept between 0.6 and 1.4
+;               (slower climbing a wave face, faster running down it)
+;   floored at min-speed
+; =====================================================================
+to-report usv-speed [v0]
+  let load-f 1 + drag-factor * load-kg
+  let sea-f 1 + wave-drag * sea-state * (0.3 + 0.7 * head-sea-factor)
+  let slope-f max list 0.6 (min list 1.4 (1 - surf-effect * wave-slope))
+  let v v0 * slope-f / (load-f * sea-f)
+  ; S2: the current adds its component along the heading (helps downstream, slows upstream)
+  if scen = 2 [ set v v + cur-speed * cos (subtract-headings heading current-heading) ]
+  report max list min-speed v
+end
+
+; turn towards (tx, ty), then move one step at the speed for that heading;
+; report true on arrival. In S3 the heading is bent around obstacles
+; (except on the final step onto the goal).
+to-report move-toward [tx ty v0]
+  let d distancexy tx ty
+  if d > 0 [ facexy tx ty ]
+  let spd usv-speed v0
+  if d <= spd [
+    setxy tx ty
+    report true
+  ]
+  if scen = 3 [
+    set heading avoid-heading heading
+    set spd usv-speed v0             ; speed depends on the new heading
+  ]
+  ifelse can-move? spd [ fd spd ] [ report false ]
+  if wakes? [ ask patch-here [ set h h - wake-strength ] ]   ; agents -> CA
+  report false
+end
+
+; =====================================================================
+; DISPLAY AND REPORTERS
+; =====================================================================
+to recolor-patches
+  let r 2 * max list 0.5 wave-strength
+  ifelse storm-visuals? and storm-level > 0 [
+    ; storm look: sea turns slate grey, crests break into white foam
+    let k storm-level
+    let foam 0.45 * r
+    ; the colour depends only on the shade level (0..1), so work out a
+    ; 64-step palette once and look each patch up in it
+    let pal n-values 64 [ i -> storm-water-color (i / 63 * 2 * r - r) r k foam ]
+    ask patches [ set pcolor item (round (63 * max list 0 (min list 1 ((h + r) / (2 * r))))) pal ]
+  ] [
+    ask patches [ set pcolor water-color blue h r ]
+  ]
+  if show-sensor? [
+    ask scs [ ask patches in-radius sensor-radius [ set pcolor water-color cyan h r ] ]
+  ]
+  ; S3: each animal's keep-out zone in violet
+  ask animals [ ask patches in-radius (radius + animal-safe-distance) [ set pcolor water-color violet h r ] ]
+  ask base-patches [ set pcolor gray ]
+  if flash-ticks > 0 [ ask patches [ set pcolor lighten pcolor ] ]   ; lightning
+end
+
+; water colour during a storm, as an RGB list:
+;   blend the calm blue shading towards slate grey by k (the storm level),
+;   then blend crests higher than `foam` towards white (whitecaps)
+to-report storm-water-color [hh r k foam]
+  let calm extract-rgb water-color blue hh r
+  let rough extract-rgb water-color gray hh r
+  let c (map [ [p q] -> p + 0.85 * k * (q - p) ] calm rough)
+  if hh > foam [
+    let f k * min list 1 ((hh - foam) / (0.25 * r))
+    set c map [ v -> v + f * (245 - v) ] c
+  ]
+  report c
+end
+
+; a lighter version of a colour (NetLogo colour number or RGB list)
+to-report lighten [col]
+  if is-list? col [ report map [ v -> min list 255 (v + 90) ] col ]
+  report (floor (col / 10)) * 10 + min list 9.9 (col mod 10 + 3)
+end
+
+; ---------------------------------------------------------------------
+; STORM VISUALS (display only)
+;   storm-level eases up to 1 while a storm is on and back to 0 after,
+;   so the look fades in and out. Rain streaks blow with the wind, a
+;   lightning flash now and then, a wind/current arrow in the corner,
+;   and the boats' sun shadows fade under the clouds. All random
+;   numbers here come from with-local-randomness, so switching
+;   storm-visuals? on or off never changes a run's results.
+; ---------------------------------------------------------------------
+to update-storm-visuals
+  ifelse storm?
+    [ set storm-level min list 1 (storm-level + 0.04) ]
+    [ set storm-level max list 0 (storm-level - 0.02) ]
+  with-local-randomness [
+    ask raindrops [
+      set rain-life rain-life - 1
+      ifelse rain-life <= 0 or not can-move? 1.5 [ die ] [ fd 1.5 ]
+    ]
+    if storm-visuals? and storm-level > 0 [
+      let hd current-heading + 20
+      create-raindrops round (40 * storm-level) [
+        set shape "rain"
+        set color [215 225 255 150]
+        set size 2.5
+        set label ""
+        setxy random-xcor random-ycor
+        set heading hd
+        set rain-life 3
+      ]
+      if storm-level > 0.8 and flash-ticks = 0 and random-float 1 < 0.015 [ set flash-ticks 3 ]
+    ]
+    if flash-ticks > 0 [ set flash-ticks flash-ticks - 1 ]
+  ]
+  ; wind / current arrow: points where the current flows, grows with its speed
+  with-local-randomness [
+    ask markers [
+      set heading current-heading
+      set size 4 + 25 * cur-speed
+      set color ifelse-value storm? [ yellow ] [ white ]
+      set label ifelse-value storm? [ "STORM" ] [ (word precision cur-speed 2 " m/tick") ]
+      set label-color color
+    ]
+  ]
+end
+
+; wave height -> shade of a hue: deepest trough = dark, highest crest = near white
+to-report water-color [base hh r]
+  let t (hh + r) / (2 * r)          ; 0 = deepest trough, 1 = highest crest
+  set t max list 0 (min list 1 t)
+  report (base - 2.7) + t * 7.5       ; blue: 102 (dark blue) to 109.5 (near white)
+end
+
+;=====================================================================
+; BOAT EFFECTS (visual only)
+;   None of this changes speed, detection or decisions, and it uses no
+;   random numbers, so a run gives the same results with it on or off.
+;   1. Shadow: offset towards the sun-facing side; further away when the
+;      boat is lifted on a crest, tucked in when it sits in a trough.
+;   2. Bobbing: the icon grows slightly on crests, shrinks in troughs.
+;   3. Roll: the icon rocks with the water slope across the hull, using a
+;      damped spring so it overshoots and settles like a real hull.
+;   4. Pitch: the shadow shifts forward when the bow rises (climbing a
+;      face) and back when it drops (running down one).
+;   5. Bow spray: a white puff when the boat climbs a steep face in a
+;      head sea.
+;=====================================================================
+to init-boat-visuals [shadow-shape]
+  set course heading
+  set roll 0
+  set roll-vel 0
+  set spray-cooldown 0
+  hatch-shadows 1 [
+    let s self
+    set shape shadow-shape
+    set color [0 0 0 90]
+    set label ""
+    pen-up
+    ask myself [ set my-shadow s ]
+  ]
+end
+
+to update-boat-visuals
+  ifelse boat-effects? [
+    ask (turtle-set scs tus) [ boat-visuals ]
+    ask shadows [ show-turtle ]
+  ] [
+    ask (turtle-set scs tus) [ set heading course  set size boat-size ]
+    ask shadows [ hide-turtle ]
+  ]
+  ask sprays [
+    set life life - 1
+    set size size + 0.4
+    set color lput (30 * life) [255 255 255]
+    if life <= 0 [ die ]
+  ]
+end
+
+to boat-visuals   ; USV procedure
+  set heading course
+  let hh [h] of patch-here
+  let along wave-slope                      ; + = bow rising
+  ; slope across the hull (+ = starboard side higher)
+  let cross 0
+  let stbd patch-at-heading-and-distance (course + 90) 1.5
+  let port patch-at-heading-and-distance (course - 90) 1.5
+  if stbd != nobody and port != nobody [ set cross ([h] of stbd - [h] of port) / 3 ]
+
+  ; 3. roll: damped spring towards the angle the water pushes it to
+  set roll-vel 0.75 * roll-vel + 0.3 * (roll-gain * cross - roll)
+  set roll max list -20 (min list 20 (roll + roll-vel))
+
+  ; 5. bow spray when climbing a steep face into the waves (only while under way)
+  if spray-cooldown > 0 [ set spray-cooldown spray-cooldown - 1 ]
+  if spray-cooldown = 0 and along > spray-slope and head-sea-factor > 0.6 and member? state ["searching" "retrieving" "returning"] [
+    set spray-cooldown 5
+    hatch-sprays 1 [
+      set shape "spray"
+      set color [255 255 255 180]
+      set size 2
+      set label ""
+      set life 6
+      pen-up
+      if can-move? (boat-size * 0.5) [ fd boat-size * 0.5 ]
+    ]
+  ]
+
+  ; 2. bobbing
+  set size boat-size * (1 + bob-gain * (max list -1.5 (min list 1.5 hh)))
+
+  ; 1 + 4. shadow position: sun offset grows with height, pitch shifts it fore/aft
+  let lift max list 0.15 (min list 1.8 (0.7 + 0.45 * hh))
+  let fwd pitch-gain * along
+  let sx clamp-x (xcor + lift * sin sun-direction + fwd * sin course)
+  let sy clamp-y (ycor + lift * cos sun-direction + fwd * cos course)
+  let shown-heading course + roll
+  let sz size
+  let shade round (90 * (1 - 0.75 * storm-level))   ; shadows fade under storm clouds
+  ask my-shadow [
+    set color lput shade [0 0 0]
+    setxy sx sy
+    set heading shown-heading
+    set size sz
+  ]
+
+  set heading shown-heading                 ; display only; reset at the start of next tick
+end
+
+to-report clamp-x [x] report max list (min-pxcor - 0.49) (min list (max-pxcor + 0.49) x) end
+to-report clamp-y [y] report max list (min-pycor - 0.49) (min list (max-pycor + 0.49) y) end
+
+to-report mean-wave-height
+  report h-abs-sum / count patches
+end
+
+to-report mass-accounted
+  report delivered-kg + sum [load-kg] of (turtle-set scs tus) + sum [weight] of plastics
+end
+
+to-report sc-idle-pct
+  if ticks = 0 [ report 0 ]
+  report 100 * sc-wait-ticks / (ticks * num-sc)
+end
+
+to-report sc-patrol-pct
+  if ticks = 0 [ report 0 ]
+  report 100 * sc-patrol-ticks / (ticks * num-sc)
+end
+
+; ---- DES statistics ----
+to-report mean-or-zero [xs]
+  report ifelse-value empty? xs [ 0 ] [ mean xs ]
+end
+
+to-report mean-queue-wait report mean-or-zero queue-waits end      ; request -> T-USV assigned
+to-report mean-response report mean-or-zero response-times end    ; request -> transfer starts
+to-report mean-berth-wait report mean-or-zero berth-waits end      ; arrival at base -> unloading
+
+to-report mean-queue-length
+  if ticks = 0 [ report 0 ]
+  report queue-len-sum / ticks
+end
+
+to-report tu-util-pct      ; share of T-USV time spent not idle
+  if ticks = 0 [ report 0 ]
+  report 100 * tu-busy-ticks / (ticks * num-tu)
+end
+
+to-report berth-util-pct   ; share of berth time spent unloading
+  if ticks = 0 [ report 0 ]
+  report 100 * berth-busy-ticks / (ticks * num-berths)
+end
+]]></code>
+  <widgets>
+    <view x="210" wrappingAllowedX="false" y="10" frameRate="30.0" minPycor="0" height="604" showTickCounter="true" patchSize="6.0" fontSize="10" wrappingAllowedY="false" width="604" tickCounterLabel="ticks" maxPycor="99" updateMode="1" maxPxcor="99" minPxcor="0"></view>
+    <button x="10" y="10" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="55">setup</button>
+    <button x="70" y="10" height="40" disableUntilTicks="true" forever="true" kind="Observer" width="65">go</button>
+    <button x="140" y="10" height="40" disableUntilTicks="true" forever="false" kind="Observer" width="60" display="step">go</button>
+    <slider x="10" step="1" y="57" max="100" width="190" display="num-plastics" height="50" min="1" direction="Horizontal" default="30.0" variable="num-plastics"></slider>
+    <slider x="10" step="1" y="112" max="10" width="190" display="sc-capacity" height="50" min="1" direction="Horizontal" default="3.0" variable="sc-capacity" units="items"></slider>
+    <slider x="10" step="1" y="167" max="50" width="190" display="sensor-radius" height="50" min="5" direction="Horizontal" default="25.0" variable="sensor-radius" units="m"></slider>
+    <slider x="10" step="0.1" y="222" max="4" width="190" display="speed-sc" height="50" min="0.5" direction="Horizontal" default="1.5" variable="speed-sc" units="m/tick"></slider>
+    <slider x="10" step="0.1" y="277" max="5" width="190" display="speed-t" height="50" min="0.5" direction="Horizontal" default="2.0" variable="speed-t" units="m/tick"></slider>
+    <slider x="10" step="0.01" y="332" max="0.3" width="190" display="drag-factor" height="50" min="0" direction="Horizontal" default="0.08" variable="drag-factor" units="/kg"></slider>
+    <slider x="10" step="0.1" y="387" max="1" width="190" display="min-speed" height="50" min="0.1" direction="Horizontal" default="0.3" variable="min-speed"></slider>
+    <slider x="10" step="1" y="442" max="20" width="190" display="spawn-margin" height="50" min="0" direction="Horizontal" default="5.0" variable="spawn-margin" units="m"></slider>
+    <slider x="10" step="100" y="497" max="5000" width="190" display="max-ticks" height="50" min="500" direction="Horizontal" default="3000.0" variable="max-ticks"></slider>
+    <chooser x="10" y="552" height="60" variable="patrol-mode" current="0" width="190" display="patrol-mode">
+      <choice type="string" value="lawnmower (from sensor radius)"></choice>
+      <choice type="string" value="fixed waypoints (original)"></choice>
+    </chooser>
+    <switch x="10" y="617" height="40" on="false" variable="early-dispatch?" width="190" display="early-dispatch?"></switch>
+    <switch x="10" y="662" height="40" on="true" variable="show-sensor?" width="190" display="show-sensor?"></switch>
+    <switch x="10" y="707" height="40" on="false" variable="show-trails?" width="190" display="show-trails?"></switch>
+    <switch x="10" y="752" height="40" on="false" variable="fixed-seed?" width="190" display="fixed-seed?"></switch>
+    <slider x="10" step="1" y="797" max="99" width="190" display="seed" height="50" min="0" direction="Horizontal" default="0.0" variable="seed"></slider>
+    <slider x="825" step="0.1" y="10" max="2" width="185" display="wave-strength" height="50" min="0" direction="Horizontal" default="1.3" variable="wave-strength"></slider>
+    <slider x="825" step="1" y="65" max="359" width="185" display="wave-heading" height="50" min="0" direction="Horizontal" default="45.0" variable="wave-heading" units="deg"></slider>
+    <slider x="825" step="1" y="120" max="40" width="185" display="wavelength" height="50" min="10" direction="Horizontal" default="20.0" variable="wavelength" units="m"></slider>
+    <slider x="825" step="0.05" y="175" max="1" width="185" display="wave-drag" height="50" min="0" direction="Horizontal" default="0.3" variable="wave-drag"></slider>
+    <slider x="825" step="0.1" y="230" max="1.5" width="185" display="surf-effect" height="50" min="0" direction="Horizontal" default="0.8" variable="surf-effect"></slider>
+    <slider x="825" step="0.05" y="285" max="1" width="185" display="wave-hiding" height="50" min="0" direction="Horizontal" default="0.4" variable="wave-hiding"></slider>
+    <switch x="825" y="340" height="40" on="true" variable="wakes?" width="185" display="wakes?"></switch>
+    <slider x="825" step="0.05" y="385" max="1" width="185" display="wake-strength" height="50" min="0" direction="Horizontal" default="0.6" variable="wake-strength"></slider>
+    <monitor x="825" precision="0" y="445" height="60" fontSize="11" width="100" display="plastics left">count plastics</monitor>
+    <monitor x="930" precision="0" y="445" height="60" fontSize="11" width="100" display="trips">trips</monitor>
+    <monitor x="825" precision="1" y="510" height="60" fontSize="11" width="100" display="generated kg">total-generated-kg</monitor>
+    <monitor x="930" precision="1" y="510" height="60" fontSize="11" width="100" display="delivered kg">delivered-kg</monitor>
+    <monitor x="825" precision="1" y="575" height="60" fontSize="11" width="100" display="mass check kg">mass-accounted</monitor>
+    <monitor x="930" precision="0" y="575" height="60" fontSize="11" width="100" display="finish tick">finish-tick</monitor>
+    <monitor x="825" precision="1" y="640" height="60" fontSize="11" width="100" display="SC idle %">sc-idle-pct</monitor>
+    <monitor x="930" precision="1" y="640" height="60" fontSize="11" width="100" display="SC patrol %">sc-patrol-pct</monitor>
+    <monitor x="825" precision="2" y="705" height="60" fontSize="11" width="100" display="mean |wave|">mean-wave-height</monitor>
+    <monitor x="930" precision="0" y="705" height="60" fontSize="11" width="100" display="missed sightings">missed-sightings</monitor>
+    <plot x="1035" autoPlotX="true" yMax="15.0" autoPlotY="true" yAxis="items" y="10" xMin="0.0" height="216" legend="true" xMax="10.0" yMin="0.0" width="315" xAxis="ticks" display="Plastic items">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="floating" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot count plastics</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="delivered" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot delivered-items</update>
+      </pen>
+    </plot>
+    <plot x="1035" autoPlotX="true" yMax="2.0" autoPlotY="true" yAxis="m/tick" y="231" xMin="0.0" height="216" legend="true" xMax="10.0" yMin="0.0" width="315" xAxis="ticks" display="USV speed">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="SC-USV (mean)" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot mean [sc-speed] of scs</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="T-USV (mean)" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot mean [tu-speed] of tus</update>
+      </pen>
+    </plot>
+    <plot x="1035" autoPlotX="true" yMax="1.0" autoPlotY="true" yAxis="|h|" y="452" xMin="0.0" height="216" legend="true" xMax="10.0" yMin="0.0" width="315" xAxis="ticks" display="Sea state (wave CA)">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="mean |h|" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot mean-wave-height</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="sea state at SC-USVs (mean)" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot mean [sea-state] of scs</update>
+      </pen>
+    </plot>
+    <switch x="10" y="852" height="40" on="false" variable="boat-effects?" width="190" display="boat-effects?"></switch>
+    <slider x="1355" step="1" y="10" max="6" width="190" display="num-sc" height="50" min="1" direction="Horizontal" default="3.0" variable="num-sc" units="USVs"></slider>
+    <slider x="1355" step="1" y="65" max="4" width="190" display="num-tu" height="50" min="1" direction="Horizontal" default="1.0" variable="num-tu" units="USVs"></slider>
+    <slider x="1355" step="1" y="120" max="3" width="190" display="num-berths" height="50" min="1" direction="Horizontal" default="1.0" variable="num-berths"></slider>
+    <chooser x="1355" y="175" height="60" variable="dispatch-policy" current="0" width="190" display="dispatch-policy">
+      <choice type="string" value="first come first served"></choice>
+      <choice type="string" value="fullest SC first"></choice>
+      <choice type="string" value="nearest SC first"></choice>
+    </chooser>
+    <slider x="1355" step="0.5" y="240" max="10" width="190" display="pick-base" height="50" min="0" direction="Horizontal" default="2.0" variable="pick-base" units="ticks"></slider>
+    <slider x="1355" step="0.1" y="295" max="5" width="190" display="pick-per-kg" height="50" min="0" direction="Horizontal" default="0.5" variable="pick-per-kg" units="ticks/kg"></slider>
+    <slider x="1355" step="1" y="350" max="40" width="190" display="transfer-setup" height="50" min="0" direction="Horizontal" default="10.0" variable="transfer-setup" units="ticks"></slider>
+    <slider x="1355" step="0.5" y="405" max="10" width="190" display="transfer-per-item" height="50" min="0" direction="Horizontal" default="2.0" variable="transfer-per-item" units="ticks"></slider>
+    <slider x="1355" step="1" y="460" max="60" width="190" display="mean-unload" height="50" min="0" direction="Horizontal" default="20.0" variable="mean-unload" units="ticks"></slider>
+    <monitor x="1355" precision="0" y="520" height="60" fontSize="11" width="92" display="pickup queue">length pickup-queue</monitor>
+    <monitor x="1453" precision="0" y="520" height="60" fontSize="11" width="92" display="berth queue">length berth-queue</monitor>
+    <monitor x="1355" precision="1" y="585" height="60" fontSize="11" width="92" display="mean queue wait">mean-queue-wait</monitor>
+    <monitor x="1453" precision="1" y="585" height="60" fontSize="11" width="92" display="mean response">mean-response</monitor>
+    <monitor x="1355" precision="1" y="650" height="60" fontSize="11" width="92" display="T-USV util %">tu-util-pct</monitor>
+    <monitor x="1453" precision="1" y="650" height="60" fontSize="11" width="92" display="berth util %">berth-util-pct</monitor>
+    <monitor x="1355" precision="2" y="715" height="60" fontSize="11" width="92" display="mean queue len">mean-queue-length</monitor>
+    <monitor x="1453" precision="1" y="715" height="60" fontSize="11" width="92" display="mean berth wait">mean-berth-wait</monitor>
+    <monitor x="1355" precision="0" y="780" height="60" fontSize="11" width="92" display="transfers">transfers</monitor>
+    <plot x="1035" autoPlotX="true" yMax="3.0" autoPlotY="true" yAxis="count" y="673" xMin="0.0" height="216" legend="true" xMax="10.0" yMin="0.0" width="315" xAxis="ticks" display="Queues and resources (DES)">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="pickup queue" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot length pickup-queue</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="busy T-USVs" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot count tus with [state != "idle"]</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="berth queue" color="-7500403" legend="true">
+        <setup></setup>
+        <update>plot length berth-queue</update>
+      </pen>
+    </plot>
+    <chooser x="1550" y="10" height="60" variable="scenario" current="0" width="190" display="scenario">
+      <choice type="string" value="1: normal collection"></choice>
+      <choice type="string" value="2: strong current / wind"></choice>
+      <choice type="string" value="3: animals and obstacles"></choice>
+    </chooser>
+    <slider x="1550" step="0.01" y="75" max="0.5" width="190" display="current-speed-mean" height="50" min="0" direction="Horizontal" default="0.15" variable="current-speed-mean" units="m/tick"></slider>
+    <slider x="1550" step="10" y="130" max="1000" width="190" display="mean-wind-gap" height="50" min="50" direction="Horizontal" default="300.0" variable="mean-wind-gap" units="ticks"></slider>
+    <slider x="1550" step="1" y="185" max="90" width="190" display="wind-shift-sd" height="50" min="0" direction="Horizontal" default="40.0" variable="wind-shift-sd" units="deg"></slider>
+    <switch x="1550" y="240" height="40" on="true" variable="storms?" width="190" display="storms?"></switch>
+    <slider x="1550" step="50" y="285" max="2000" width="190" display="mean-calm" height="50" min="100" direction="Horizontal" default="600.0" variable="mean-calm" units="ticks"></slider>
+    <slider x="1550" step="10" y="340" max="600" width="190" display="mean-storm-length" height="50" min="20" direction="Horizontal" default="150.0" variable="mean-storm-length" units="ticks"></slider>
+    <slider x="1550" step="0.1" y="395" max="3" width="190" display="storm-factor" height="50" min="1" direction="Horizontal" default="2.0" variable="storm-factor"></slider>
+    <switch x="1550" y="450" height="40" on="false" variable="storm-hold?" width="190" display="storm-hold?"></switch>
+    <switch x="1550" y="690" height="40" on="true" variable="storm-visuals?" width="190" display="storm-visuals?"></switch>
+    <slider x="10" step="1" y="897" max="10" width="190" display="render-every" height="50" min="1" direction="Horizontal" default="2.0" variable="render-every" units="ticks"></slider>
+    <monitor x="1550" precision="0" y="495" height="60" fontSize="11" width="92" display="storms">storms</monitor>
+    <monitor x="1648" precision="0" y="495" height="60" fontSize="11" width="92" display="storm ticks">storm-ticks</monitor>
+    <monitor x="1550" precision="0" y="560" height="60" fontSize="11" width="92" display="wind shifts">wind-shifts</monitor>
+    <monitor x="1648" precision="0" y="560" height="60" fontSize="11" width="92" display="targets lost">targets-lost</monitor>
+    <monitor x="1550" precision="2" y="625" height="60" fontSize="11" width="92" display="current m/tick">cur-speed</monitor>
+    <monitor x="1648" precision="0" y="625" height="60" fontSize="11" width="92" display="storm hold">storm-hold-ticks</monitor>
+    <slider x="1745" step="1" y="10" max="15" width="190" display="num-rocks" height="50" min="0" direction="Horizontal" default="6.0" variable="num-rocks"></slider>
+    <slider x="1745" step="0.5" y="65" max="8" width="190" display="safe-distance" height="50" min="1" direction="Horizontal" default="3.0" variable="safe-distance" units="m"></slider>
+    <slider x="1745" step="10" y="120" max="600" width="190" display="mean-animal-gap" height="50" min="20" direction="Horizontal" default="150.0" variable="mean-animal-gap" units="ticks"></slider>
+    <slider x="1745" step="10" y="175" max="600" width="190" display="mean-stay" height="50" min="20" direction="Horizontal" default="150.0" variable="mean-stay" units="ticks"></slider>
+    <slider x="1745" step="0.5" y="230" max="15" width="190" display="animal-safe-distance" height="50" min="2" direction="Horizontal" default="6.0" variable="animal-safe-distance" units="m"></slider>
+    <slider x="1745" step="1" y="285" max="100" width="190" display="animal-wait" height="50" min="1" direction="Horizontal" default="10.0" variable="animal-wait" units="ticks"></slider>
+    <monitor x="1745" precision="0" y="345" height="60" fontSize="11" width="92" display="animals">count animals</monitor>
+    <monitor x="1843" precision="0" y="345" height="60" fontSize="11" width="92" display="arrivals">animal-arrivals</monitor>
+    <monitor x="1745" precision="0" y="410" height="60" fontSize="11" width="92" display="holds">holds</monitor>
+    <monitor x="1843" precision="0" y="410" height="60" fontSize="11" width="92" display="hold ticks">sc-hold-ticks</monitor>
+    <monitor x="1745" precision="0" y="475" height="60" fontSize="11" width="92" display="close calls">close-calls</monitor>
+    <plot x="1035" autoPlotX="true" yMax="3.0" autoPlotY="true" yAxis="value" y="894" xMin="0.0" height="216" legend="true" xMax="10.0" yMin="0.0" width="315" xAxis="ticks" display="Scenario events">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="storm on" color="-7500403" legend="true">
+        <setup></setup>
+        <update>plot ifelse-value storm? [ 1 ] [ 0 ]</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="current x10" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot 10 * cur-speed</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="animals" color="-955883" legend="true">
+        <setup></setup>
+        <update>plot count animals</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="holding SC-USVs" color="-8630108" legend="true">
+        <setup></setup>
+        <update>plot count scs with [state = "holding"]</update>
+      </pen>
+    </plot>
+  </widgets>
+  <info>## WHAT IS IT?
+
+The USV marine plastic collection model, built as a **hybrid agent-based + cellular automaton + discrete event** model, with three scenarios (chooser `scenario`):
+
+1. **Normal collection.** Static plastic.
+2. **Strong current / wind.** Plastic drifts; the current shifts and storms come and go at random times.
+3. **Marine animals and obstacles.** Rocks and animals that come and go; USVs keep a safe distance and wait for animals to leave before collecting.
+
+* **Agent layer:** a fleet of Search-and-Collect USVs (red) and Transport USVs (green) collect plastic items (yellow, size = weight).
+* **CA layer:** the water surface. Each patch is a cell with a surface height `h`. Light patches are crests, dark patches are troughs. Cyan shading is the SC-USVs' sensor range.
+* **DES layer:** an event list of timed events. Picking up, transferring and unloading take time, T-USVs are a shared resource that SC-USVs queue for, and the base has a limited number of unloading berths.
+
+## HOW IT WORKS
+
+**Wave CA rule.** Every tick, every patch calculates its next height from its own height, its height last tick and the mean of its 8 neighbours:
+
+`new-h = (2h - old-h + c² (mean of neighbours - h)) × damping`
+
+with c² = 0.5 and damping = 0.98. All patches update at the same time (synchronous). This is a discrete 2D wave equation: disturbances travel, interfere and fade.
+
+The wind feeds the CA in two ways:
+
+* **Swell.** Every tick the wind gives the surface a small push shaped like two long plane waves travelling towards `wave-heading` (the second one is 30% shorter, 25° off and half as strong). The push moves at the CA's own wave speed, so the CA builds it up into lines of crests and troughs `wavelength` metres apart.
+* **Chop.** 3 short gusts per tick, each a 7-patch line lying along the crest direction, add small wavelets on top.
+
+**Agents.**
+
+* SC-USV: SEARCHING → PICKING → SEARCHING … → (hold full) WAITING → TRANSFERRING → SEARCHING … → COMPLETED; in Scenario 3 also SEARCHING → HOLDING → SEARCHING.
+* T-USV: IDLE → RETRIEVING → TRANSFERRING → RETURNING → (QUEUED for a berth) → UNLOADING → IDLE.
+* Each SC-USV patrols its own block of neighbouring lawnmower lanes (with the fixed route, all share it from different starting points). An item another SC-USV has locked on to is ignored.
+
+**Discrete event layer.**
+
+* *Event list.* Each event is (time, kind, agent), kept sorted by time. At the start of every tick, every event with time ≤ now is processed in time order. Time therefore advances in fixed steps of one tick, with an event list for the timed events. An activity of length 0 finishes at once.
+* *Activities* (start event → end event):
+  * picking up an item: `pick-base + pick-per-kg × weight` ticks;
+  * transfer at sea: `transfer-setup + transfer-per-item × items` ticks; the SC-USV and the T-USV are both busy;
+  * unloading at base: random, exponential with mean `mean-unload` ticks.
+* *Scenario events* (Scenarios 2 and 3): wind shifts, storm start and end, animal arrival and departure, and retry. Each random process schedules its own next event when it fires, so it keeps going for the whole run.
+* *Pickup queue (T-USVs as servers).* A full SC-USV sends a pickup request (with `early-dispatch?`, one item before it is full). Requests wait in a queue. Whenever a request arrives or a T-USV becomes free, the dispatcher chooses a request by `dispatch-policy` (first come first served, fullest SC-USV first, or nearest SC-USV first) and sends the nearest idle T-USV.
+* *Berth queue.* The base has `num-berths` unloading berths. A T-USV that arrives when all are busy waits in a first-come-first-served queue.
+
+**Scenario 2: strong current / wind.**
+
+* A surface current flows towards `current-heading` at `current-speed`. Every tick each item drifts with it, plus a small random eddy. An item being picked up is held and does not drift.
+* *Wind shift* events come at random times (exponential, mean `mean-wind-gap`). Each turns the current by a normal random angle (s.d. `wind-shift-sd`) and sets its speed to between 0.5 and 1.5 × `current-speed-mean`.
+* *Storm* events (with `storms?` on): calm spells and storms have random lengths (exponential, means `mean-calm` and `mean-storm-length`). A storm multiplies the wind forcing of the wave CA and the current by `storm-factor`, so the waves build up over the following ticks and die down after it ends.
+* The current adds its component along a USV's heading to its speed: it helps downstream and slows upstream.
+* SC-USVs follow their target as it drifts; a target that drifts out of sensor range is lost (`targets lost`). T-USVs chase the moving SC-USV.
+* With `storm-hold?` on, SC-USVs stop searching during a storm (a safety rule).
+* *Storm visuals* (`storm-visuals?`, display only): during a storm the sea fades to slate grey, wave crests break into white foam, rain streaks blow with the wind, lightning flashes now and then, and the boats' sun shadows fade. The arrow in the top-right corner shows where the current flows (longer = faster) and turns yellow with a STORM label during a storm. These effects use their own random numbers, so they never change a run's results.
+
+**Scenario 3: marine animals and obstacles.**
+
+* `num-rocks` fixed rocks (radius 2–4 m) are placed away from the base; no plastic is placed close to a rock.
+* *Animal arrival* events come at random times (exponential, mean `mean-animal-gap`). An animal appears near a random floating item (animals are drawn to debris), wanders slowly, and leaves after a random stay (exponential, mean `mean-stay`): an *animal departure* event. Its keep-out zone (radius + `animal-safe-distance`) is shaded violet.
+* *Obstacle avoidance.* Every USV steers around rocks (keep-out = radius + `safe-distance`) and animals: the heading is the sum of a pull towards the goal and, for each obstacle ahead, a push away from it and around it on the side the goal lies. The push grows as the USV gets closer.
+* *Wait and retry.* If an animal is close to an SC-USV's target, the SC-USV keeps the item marked (no other SC-USV takes it) and stops where it is, which is still within sensor range of the item (HOLDING). If an animal comes too close while it waits, it backs away, but never so far that the item leaves sensor range. Every `animal-wait` ticks a *retry* event checks again; as soon as the animal has left, the SC-USV goes in and collects the item. `holds` counts how often this happened and `hold ticks` how long SC-USVs waited in total.
+* `close calls` counts USV-ticks spent within half the safe distance of an animal.
+
+**Coupling, CA → agents.**
+
+* **Sea state slows the USVs, most in a head sea.** Each patch keeps a running mean of h² (about the last 50 ticks); its square root is the local sea state. `sea-f = 1 + wave-drag × sea-state × (0.3 + 0.7 × head-sea)`, where head-sea is 0 in a following sea and 1 in a head sea.
+* **Wave faces.** `slope-f = 1 - surf-effect × slope along heading`, kept between 0.6 and 1.4.
+* Full speed: `v = v0 × slope-f / ((1 + drag-factor × load) × sea-f)`, never below `min-speed`.
+* **Detection.** An item in a trough is seen with probability `1 - 2 × wave-hiding × depth below calm level`. An item on a crest is always seen. Once locked on, the target is tracked.
+
+**Coupling, agents → CA.** With `wakes?` on, a moving USV pushes its patch down by `wake-strength`, and the wake spreads through the CA.
+
+**Boat effects (visual only).** With `boat-effects?` on, each USV shows a shadow, bobbing, roll, pitch and bow spray. These do not change any result.
+
+## HOW TO USE IT
+
+Pick a `scenario`, then press **setup** and **go**. If the model runs slowly, raise `render-every` (the sea is redrawn only every N ticks; results are not affected) or turn off `show-sensor?`, `boat-effects?` and `storm-visuals?`. The DES controls are in the first column on the right, Scenario 2 controls (under the chooser) in the next, Scenario 3 controls in the last. Settings for a scenario that is not chosen have no effect.
+
+* Set `num-sc` and `num-tu` to choose the fleet.
+* Set every activity time (`pick-base`, `pick-per-kg`, `transfer-setup`, `transfer-per-item`, `mean-unload`) to 0 to switch the DES delays off; with `num-sc` = `num-tu` = 1 this gives the basic one SC-USV, one T-USV model.
+* Set `wave-strength`, `wakes?` off and `wave-hiding` / `wave-drag` to 0 for calm water.
+* Turn on `fixed-seed?` to repeat a run.
+
+## THINGS TO NOTICE
+
+* The *Queues and resources* plot shows the pickup queue, how many T-USVs are busy, and the berth queue.
+* `mean queue wait` is the time from a pickup request to a T-USV being assigned; `mean response` is the time from the request to the transfer starting.
+* `T-USV util %` near 100 means the T-USVs are the bottleneck: adding SC-USVs will mostly add waiting.
+* `mass check kg` should always equal `generated kg`.
+
+## THINGS TO TRY
+
+* `des-fleet-mix`: 1–4 SC-USVs × 1–3 T-USVs. Where does adding SC-USVs stop shortening `finish tick`?
+* `des-dispatch-policy`: which policy gives the shortest wait with 4 SC-USVs and 1 or 2 T-USVs?
+* `des-capacity-vs-transfer-cost`: with a fixed set-up cost per transfer, a small hold means many transfers and a large one means a slow, heavy boat. Look for the best `sc-capacity`.
+* `des-berths`: when does a second berth help?
+* `s2-current-strength`: how much does a stronger current slow the fleet, and how many targets are lost?
+* `s2-storms`: does stopping during storms (`storm-hold?`) cost time?
+* `s3-animals`: how much waiting do animals cause, depending on how often they come and how often the SC-USV checks (`animal-wait`)?
+* `s3-rocks`: how much do more rocks lengthen the routes?
+* `scenario-comparison`: the same fleet in all three scenarios.
+
+## ASSUMPTIONS AND LIMITATIONS
+
+* The wave CA models surface height only. The Scenario 2 current is a separate, uniform flow (same everywhere), not computed from the CA.
+* Wave height is in relative units; values are illustrative, not calibrated to real sea states.
+* 1 patch = 1 m, 1 tick = 1 time step. Events are processed at the first tick on or after their scheduled time.
+* A T-USV serves one SC-USV per trip. Collection and hand-off never fail; there are no breakdowns or batteries.
+* Obstacle avoidance is a simple steering rule. USVs do not avoid each other, and a USV can occasionally get stuck between obstacles until an animal moves away.
+* In Scenario 3 a T-USV cannot reach an SC-USV that sits inside an animal's keep-out zone until the animal leaves.
+* All BehaviorSpace experiments set `scenario` explicitly and use `fixed-seed?` with a range of seeds, so every run can be repeated.
+
+## CREDITS AND REFERENCES
+
+Group project, TEB2103 Modelling and Simulation, Universiti Teknologi PETRONAS, September 2026. Extends the Python prototype in rocketshipz/USV-lite-simulation.
+</info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="sc-usv" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="60" y="285"></point>
+        <point x="60" y="70"></point>
+        <point x="82" y="15"></point>
+        <point x="105" y="70"></point>
+        <point x="105" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="285"></point>
+        <point x="195" y="70"></point>
+        <point x="217" y="15"></point>
+        <point x="240" y="70"></point>
+        <point x="240" y="285"></point>
+      </polygon>
+      <line endX="195" startY="65" marked="false" color="-1" endY="65" startX="105"></line>
+      <line endX="195" startY="90" marked="false" color="-1" endY="90" startX="105"></line>
+      <line endX="195" startY="115" marked="false" color="-1" endY="115" startX="105"></line>
+      <line endX="195" startY="140" marked="false" color="-1" endY="140" startX="105"></line>
+      <line endX="120" startY="55" marked="false" color="-1" endY="165" startX="120"></line>
+      <line endX="150" startY="55" marked="false" color="-1" endY="165" startX="150"></line>
+      <line endX="180" startY="55" marked="false" color="-1" endY="165" startX="180"></line>
+      <rectangle endX="195" startY="165" marked="true" color="-1920102913" endY="230" startX="105" filled="true"></rectangle>
+      <circle x="126" y="173" marked="false" color="-1" diameter="48" filled="true"></circle>
+      <circle x="140" y="187" marked="false" color="255" diameter="20" filled="true"></circle>
+      <rectangle endX="95" startY="270" marked="false" color="255" endY="290" startX="70" filled="true"></rectangle>
+      <rectangle endX="230" startY="270" marked="false" color="255" endY="290" startX="205" filled="true"></rectangle>
+    </shape>
+    <shape name="sc-usv-shadow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="60" y="285"></point>
+        <point x="60" y="70"></point>
+        <point x="82" y="15"></point>
+        <point x="105" y="70"></point>
+        <point x="105" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="285"></point>
+        <point x="195" y="70"></point>
+        <point x="217" y="15"></point>
+        <point x="240" y="70"></point>
+        <point x="240" y="285"></point>
+      </polygon>
+      <rectangle endX="195" startY="165" marked="true" color="-1920102913" endY="230" startX="105" filled="true"></rectangle>
+    </shape>
+    <shape name="spray" rotatable="false" editableColorIndex="0">
+      <circle x="105" y="105" marked="true" color="-1920102913" diameter="90" filled="true"></circle>
+      <circle x="45" y="135" marked="true" color="-1920102913" diameter="75" filled="true"></circle>
+      <circle x="180" y="135" marked="true" color="-1920102913" diameter="75" filled="true"></circle>
+      <circle x="90" y="45" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <circle x="150" y="50" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+    </shape>
+    <shape name="tu-usv" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="75" y="285"></point>
+        <point x="75" y="80"></point>
+        <point x="105" y="35"></point>
+        <point x="150" y="15"></point>
+        <point x="195" y="35"></point>
+        <point x="225" y="80"></point>
+        <point x="225" y="285"></point>
+      </polygon>
+      <rectangle endX="205" startY="105" marked="false" color="1077952767" endY="260" startX="95" filled="true"></rectangle>
+      <line endX="205" startY="155" marked="true" color="-1920102913" endY="155" startX="95"></line>
+      <line endX="205" startY="210" marked="true" color="-1920102913" endY="210" startX="95"></line>
+      <line endX="150" startY="105" marked="true" color="-1920102913" endY="260" startX="150"></line>
+      <circle x="133" y="43" marked="false" color="-1" diameter="34" filled="true"></circle>
+      <rectangle endX="130" startY="275" marked="false" color="255" endY="292" startX="95" filled="true"></rectangle>
+      <rectangle endX="205" startY="275" marked="false" color="255" endY="292" startX="170" filled="true"></rectangle>
+    </shape>
+    <shape name="tu-usv-shadow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="75" y="285"></point>
+        <point x="75" y="80"></point>
+        <point x="105" y="35"></point>
+        <point x="150" y="15"></point>
+        <point x="195" y="35"></point>
+        <point x="225" y="80"></point>
+        <point x="225" y="285"></point>
+      </polygon>
+    </shape>
+    <shape name="rock" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="60" y="75"></point>
+        <point x="120" y="30"></point>
+        <point x="195" y="45"></point>
+        <point x="255" y="105"></point>
+        <point x="270" y="180"></point>
+        <point x="225" y="255"></point>
+        <point x="135" y="270"></point>
+        <point x="60" y="240"></point>
+        <point x="30" y="165"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="120" y="75"></point>
+        <point x="180" y="75"></point>
+        <point x="210" y="120"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+    </shape>
+    <shape name="rain" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="30" marked="true" color="-1920102913" endY="270" startX="150"></line>
+    </shape>
+    <shape name="arrow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="45" y="120"></point>
+        <point x="120" y="120"></point>
+        <point x="120" y="300"></point>
+        <point x="180" y="300"></point>
+        <point x="180" y="120"></point>
+        <point x="255" y="120"></point>
+      </polygon>
+    </shape>
+    <shape name="animal" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="90" y="105"></point>
+        <point x="30" y="60"></point>
+        <point x="45" y="120"></point>
+        <point x="90" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="210" y="105"></point>
+        <point x="270" y="60"></point>
+        <point x="255" y="120"></point>
+        <point x="210" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="210"></point>
+        <point x="60" y="255"></point>
+        <point x="105" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="210"></point>
+        <point x="240" y="255"></point>
+        <point x="195" y="240"></point>
+      </polygon>
+      <circle x="120" y="20" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <circle x="75" y="75" marked="true" color="-1920102913" diameter="150" filled="true"></circle>
+      <circle x="105" y="105" marked="false" color="255" diameter="90" filled="false"></circle>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup repeat 75 [ go ]</previewCommands>
+  <experiments>
+    <experiment name="calm-baseline" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>delivered-kg</metric>
+        <metric>total-generated-kg</metric>
+        <metric>sc-wait-ticks</metric>
+        <metric>sc-patrol-ticks</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;1: normal collection&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="15"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pick-base">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pick-per-kg">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="transfer-setup">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="transfer-per-item">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="mean-unload">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="99"></steppedValueSet>
+        <enumeratedValueSet variable="wave-strength">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wakes?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="wave-strength" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>sc-wait-ticks</metric>
+        <metric>sc-patrol-ticks</metric>
+        <metric>missed-sightings</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;1: normal collection&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="15"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pick-base">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pick-per-kg">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="transfer-setup">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="transfer-per-item">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="mean-unload">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="99"></steppedValueSet>
+        <enumeratedValueSet variable="wave-strength">
+          <value value="0"></value>
+          <value value="0.5"></value>
+          <value value="1"></value>
+          <value value="1.5"></value>
+          <value value="2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wakes?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sensor-radius-vs-patrol" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>count plastics</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;1: normal collection&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="15"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pick-base">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pick-per-kg">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="transfer-setup">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="transfer-per-item">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="mean-unload">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="99"></steppedValueSet>
+        <enumeratedValueSet variable="sensor-radius">
+          <value value="10"></value>
+          <value value="15"></value>
+          <value value="20"></value>
+          <value value="25"></value>
+          <value value="30"></value>
+          <value value="40"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="patrol-mode">
+          <value value="&quot;lawnmower (from sensor radius)&quot;"></value>
+          <value value="&quot;fixed waypoints (original)&quot;"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="capacity" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>sc-wait-ticks</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;1: normal collection&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="15"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pick-base">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pick-per-kg">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="transfer-setup">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="transfer-per-item">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="mean-unload">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="99"></steppedValueSet>
+        <enumeratedValueSet variable="sc-capacity">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="8"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="des-fleet-mix" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>transfers</metric>
+        <metric>delivered-kg</metric>
+        <metric>mean-queue-wait</metric>
+        <metric>mean-response</metric>
+        <metric>mean-queue-length</metric>
+        <metric>tu-util-pct</metric>
+        <metric>berth-util-pct</metric>
+        <metric>mean-berth-wait</metric>
+        <metric>sc-idle-pct</metric>
+        <metric>sc-patrol-pct</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;1: normal collection&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="29"></steppedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="30"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="des-dispatch-policy" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>transfers</metric>
+        <metric>delivered-kg</metric>
+        <metric>mean-queue-wait</metric>
+        <metric>mean-response</metric>
+        <metric>mean-queue-length</metric>
+        <metric>tu-util-pct</metric>
+        <metric>berth-util-pct</metric>
+        <metric>mean-berth-wait</metric>
+        <metric>sc-idle-pct</metric>
+        <metric>sc-patrol-pct</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;1: normal collection&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="29"></steppedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+          <value value="2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="30"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dispatch-policy">
+          <value value="&quot;first come first served&quot;"></value>
+          <value value="&quot;fullest SC first&quot;"></value>
+          <value value="&quot;nearest SC first&quot;"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="des-capacity-vs-transfer-cost" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>transfers</metric>
+        <metric>delivered-kg</metric>
+        <metric>mean-queue-wait</metric>
+        <metric>mean-response</metric>
+        <metric>mean-queue-length</metric>
+        <metric>tu-util-pct</metric>
+        <metric>berth-util-pct</metric>
+        <metric>mean-berth-wait</metric>
+        <metric>sc-idle-pct</metric>
+        <metric>sc-patrol-pct</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;1: normal collection&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="19"></steppedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="30"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="sc-capacity">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="transfer-setup">
+          <value value="0"></value>
+          <value value="10"></value>
+          <value value="20"></value>
+          <value value="40"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="des-berths" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>transfers</metric>
+        <metric>delivered-kg</metric>
+        <metric>mean-queue-wait</metric>
+        <metric>mean-response</metric>
+        <metric>mean-queue-length</metric>
+        <metric>tu-util-pct</metric>
+        <metric>berth-util-pct</metric>
+        <metric>mean-berth-wait</metric>
+        <metric>sc-idle-pct</metric>
+        <metric>sc-patrol-pct</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;1: normal collection&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="29"></steppedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="30"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-berths">
+          <value value="1"></value>
+          <value value="2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="mean-unload">
+          <value value="10"></value>
+          <value value="20"></value>
+          <value value="40"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="s2-current-strength" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>transfers</metric>
+        <metric>delivered-kg</metric>
+        <metric>mean-queue-wait</metric>
+        <metric>mean-response</metric>
+        <metric>mean-queue-length</metric>
+        <metric>tu-util-pct</metric>
+        <metric>berth-util-pct</metric>
+        <metric>mean-berth-wait</metric>
+        <metric>sc-idle-pct</metric>
+        <metric>sc-patrol-pct</metric>
+        <metric>storms</metric>
+        <metric>storm-ticks</metric>
+        <metric>storm-hold-ticks</metric>
+        <metric>wind-shifts</metric>
+        <metric>targets-lost</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;2: strong current / wind&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="29"></steppedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="30"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="storms?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="current-speed-mean">
+          <value value="0"></value>
+          <value value="0.1"></value>
+          <value value="0.2"></value>
+          <value value="0.3"></value>
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="s2-storms" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>transfers</metric>
+        <metric>delivered-kg</metric>
+        <metric>mean-queue-wait</metric>
+        <metric>mean-response</metric>
+        <metric>mean-queue-length</metric>
+        <metric>tu-util-pct</metric>
+        <metric>berth-util-pct</metric>
+        <metric>mean-berth-wait</metric>
+        <metric>sc-idle-pct</metric>
+        <metric>sc-patrol-pct</metric>
+        <metric>storms</metric>
+        <metric>storm-ticks</metric>
+        <metric>storm-hold-ticks</metric>
+        <metric>wind-shifts</metric>
+        <metric>targets-lost</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;2: strong current / wind&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="29"></steppedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="30"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="storms?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="mean-calm">
+          <value value="300"></value>
+          <value value="600"></value>
+          <value value="1200"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="storm-hold?">
+          <value value="false"></value>
+          <value value="true"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="s3-animals" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>transfers</metric>
+        <metric>delivered-kg</metric>
+        <metric>mean-queue-wait</metric>
+        <metric>mean-response</metric>
+        <metric>mean-queue-length</metric>
+        <metric>tu-util-pct</metric>
+        <metric>berth-util-pct</metric>
+        <metric>mean-berth-wait</metric>
+        <metric>sc-idle-pct</metric>
+        <metric>sc-patrol-pct</metric>
+        <metric>animal-arrivals</metric>
+        <metric>holds</metric>
+        <metric>sc-hold-ticks</metric>
+        <metric>close-calls</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;3: animals and obstacles&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="29"></steppedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="30"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="mean-animal-gap">
+          <value value="50"></value>
+          <value value="150"></value>
+          <value value="400"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="animal-wait">
+          <value value="5"></value>
+          <value value="10"></value>
+          <value value="30"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="s3-rocks" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>transfers</metric>
+        <metric>delivered-kg</metric>
+        <metric>mean-queue-wait</metric>
+        <metric>mean-response</metric>
+        <metric>mean-queue-length</metric>
+        <metric>tu-util-pct</metric>
+        <metric>berth-util-pct</metric>
+        <metric>mean-berth-wait</metric>
+        <metric>sc-idle-pct</metric>
+        <metric>sc-patrol-pct</metric>
+        <metric>animal-arrivals</metric>
+        <metric>holds</metric>
+        <metric>sc-hold-ticks</metric>
+        <metric>close-calls</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;3: animals and obstacles&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="29"></steppedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="30"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-rocks">
+          <value value="0"></value>
+          <value value="5"></value>
+          <value value="10"></value>
+          <value value="15"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="scenario-comparison" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="3000">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>done?</exitCondition>
+      <metrics>
+        <metric>done?</metric>
+        <metric>finish-tick</metric>
+        <metric>trips</metric>
+        <metric>transfers</metric>
+        <metric>delivered-kg</metric>
+        <metric>mean-queue-wait</metric>
+        <metric>mean-response</metric>
+        <metric>mean-queue-length</metric>
+        <metric>tu-util-pct</metric>
+        <metric>berth-util-pct</metric>
+        <metric>mean-berth-wait</metric>
+        <metric>sc-idle-pct</metric>
+        <metric>sc-patrol-pct</metric>
+        <metric>storms</metric>
+        <metric>storm-ticks</metric>
+        <metric>storm-hold-ticks</metric>
+        <metric>wind-shifts</metric>
+        <metric>targets-lost</metric>
+        <metric>animal-arrivals</metric>
+        <metric>holds</metric>
+        <metric>sc-hold-ticks</metric>
+        <metric>close-calls</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed" first="0" step="1" last="29"></steppedValueSet>
+        <enumeratedValueSet variable="num-sc">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-tu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-plastics">
+          <value value="30"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;1: normal collection&quot;"></value>
+          <value value="&quot;2: strong current / wind&quot;"></value>
+          <value value="&quot;3: animals and obstacles&quot;"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+  </experiments>
+</model>
